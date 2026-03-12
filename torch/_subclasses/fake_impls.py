@@ -1330,82 +1330,109 @@ def conv(
         func, args=args, kwargs=kwargs, normalize_to_only_use_kwargs=True
     )
     device = new_kwargs["input"].fake_device
-    # need to re-enable mode so the tensors report fake device
     with fake_mode:
-        # if the input is unsqueezed is done in Convolution.cpp we get segfault
-        k = new_kwargs["weight"].ndim
+        input = new_kwargs["input"]
+        weight = new_kwargs["weight"]
+        k = weight.ndim
 
-        # Avoid importing sympy at a module level
+        # Determine the memory format for the forward output (also used for
+        # grad_input in the backward).  When all shapes are concrete, query
+        # the actual backend via _select_conv_backend so that device-specific
+        # behavior (cuDNN, MKL-DNN, MPS) is respected.  Fall back to a
+        # strides-based heuristic for unbacked SymInts or meta tensors
+        # (where _select_conv_backend returns Overrideable).
         from torch.fx.experimental.symbolic_shapes import has_guarding_hint
 
-        all_hinted = all(
-            has_guarding_hint(s) for s in new_kwargs["input"].shape
-        ) and all(has_guarding_hint(s) for s in new_kwargs["weight"].shape)
-
-        if not all_hinted:
-            # TODO: We can make this a little more faithful with best effort
-            # channels last detection (but only if it's statically obvious!)
-            mem_fmt = None
-        else:
-            if func is aten.convolution.default:
-                conv_backend = torch._C._select_conv_backend(**new_kwargs)
-            else:
-                conv_backend = torch._C._select_conv_backend(
-                    new_kwargs["input"],
-                    new_kwargs["weight"],
-                    bias=None,
-                    stride=new_kwargs["stride"],
-                    padding=new_kwargs["padding"],
-                    dilation=new_kwargs["dilation"],
-                    transposed=new_kwargs["transposed"],
-                    output_padding=new_kwargs["output_padding"],
-                    groups=new_kwargs["groups"],
-                    bias_sizes=new_kwargs["bias_sizes"],
-                )
-            # Expand 1d -> 2d.
-            # Note: Avoid expanding before calling _select_conv_backend,
-            # as the function handles 2D expansion internally.
-            if (
-                k == 3
-                and not new_kwargs["input"].is_mkldnn
-                and not new_kwargs["input"].is_xpu
-            ):
-                # Note: Using input.to(memory_format=contiguous) does not work.
-                new_kwargs["input"] = new_kwargs["input"].contiguous().unsqueeze(2)
-                new_kwargs["weight"] = new_kwargs["weight"].unsqueeze(2)
-                if len(new_kwargs["stride"]) == 1:
-                    new_kwargs["stride"].insert(0, 1)
-                    new_kwargs["padding"].insert(0, 0)
-                    new_kwargs["dilation"].insert(0, 1)
-                    new_kwargs["output_padding"].insert(0, 0)
-            mem_fmt = torch._C._conv_determine_backend_memory_format(
-                new_kwargs["input"], new_kwargs["weight"], conv_backend
+        all_hinted = all(has_guarding_hint(s) for s in input.shape) and all(
+            has_guarding_hint(s) for s in weight.shape
+        )
+        mem_fmt: torch.memory_format = torch.contiguous_format
+        if all_hinted:
+            # convolution has "bias" but not "bias_sizes"; convolution_backward
+            # has "bias_sizes" but not "bias". .get() handles both with one call.
+            bias = new_kwargs.get("bias")
+            select_kwargs: dict[str, object] = dict(
+                stride=new_kwargs["stride"],
+                padding=new_kwargs["padding"],
+                dilation=new_kwargs["dilation"],
+                transposed=new_kwargs["transposed"],
+                output_padding=new_kwargs["output_padding"],
+                groups=new_kwargs["groups"],
+                bias=bias,
             )
-            # revert 2d -> 1d
-            if (
-                k == 3
-                and not new_kwargs["input"].is_mkldnn
-                and not new_kwargs["input"].is_xpu
-            ):
-                new_kwargs["input"] = new_kwargs["input"].squeeze(2)
-                new_kwargs["weight"] = new_kwargs["weight"].squeeze(2)
-                if len(new_kwargs["stride"]) == 2:
-                    new_kwargs["stride"].pop(0)
-                    new_kwargs["padding"].pop(0)
-                    new_kwargs["dilation"].pop(0)
-                    new_kwargs["output_padding"].pop(0)
+            if bias is None:
+                select_kwargs["bias_sizes"] = new_kwargs.get("bias_sizes")
+            conv_backend = torch._C._select_conv_backend(input, weight, **select_kwargs)
 
-    def convert(
-        t: torch.Tensor | None, mem_fmt: torch.memory_format | None
-    ) -> FakeTensor | None:
+            # pyrefly: ignore[missing-attribute]  (_ConvBackend is a C++ enum)
+            if conv_backend != torch._C._ConvBackend.Overrideable:
+                _input, _weight = input, weight
+                if k == 3 and not input.is_mkldnn and not input.is_xpu:
+                    # Expand 1d -> 2d before querying; _select_conv_backend
+                    # handles this internally but _conv_determine_backend_memory_format
+                    # does not.
+                    _input = input.contiguous().unsqueeze(2)
+                    _weight = weight.unsqueeze(2)
+                mem_fmt = torch._C._conv_determine_backend_memory_format(
+                    _input, _weight, conv_backend
+                )
+            else:
+                all_hinted = False  # fall through to heuristic below
+        else:
+            # Strides-based heuristic: used for unbacked SymInts and meta tensors.
+            # Real backends (cuDNN, MKL-DNN, MPS) produce channels_last output
+            # when either input or weight is channels_last.
+            input_fmt = torch._prims_common.suggest_memory_format(input)
+            weight_fmt_hint = torch._prims_common.suggest_memory_format(weight)
+            if (
+                input_fmt == torch.channels_last
+                or weight_fmt_hint == torch.channels_last
+            ):
+                mem_fmt = torch.channels_last
+            elif (
+                input_fmt == torch.channels_last_3d
+                or weight_fmt_hint == torch.channels_last_3d
+            ):
+                mem_fmt = torch.channels_last_3d
+            else:
+                mem_fmt = input_fmt
+
+        # Determine grad_weight format (used only in backward).
+        # For conv1d (k == 3): use mem_fmt directly (the 2d backend format after
+        # unsqueeze/squeeze naturally reproduces the weight strided layout).
+        # For conv2d/3d backward: mirror meta_convolution_backward logic —
+        # grad_weight format is _conv_memory_format(input, grad_output), which
+        # matches what cuDNN/MPS produce (channels_last if either is channels_last).
+        # For forward: weight_fmt is unused.
+        if k == 3 and not input.is_mkldnn and not input.is_xpu:
+            weight_fmt = mem_fmt
+        elif func is aten.convolution_backward.default:
+            go_fmt = torch._prims_common.suggest_memory_format(
+                new_kwargs["grad_output"]
+            )
+            in_fmt = torch._prims_common.suggest_memory_format(input)
+            if in_fmt == torch.channels_last or go_fmt == torch.channels_last:
+                weight_fmt = torch.channels_last
+            elif in_fmt == torch.channels_last_3d or go_fmt == torch.channels_last_3d:
+                weight_fmt = torch.channels_last_3d
+            else:
+                weight_fmt = torch.contiguous_format
+        else:
+            weight_fmt = torch._prims_common.suggest_memory_format(weight)
+
+    def convert(t: torch.Tensor | None, fmt: torch.memory_format) -> FakeTensor | None:
         if t is None:
             return t
-        if mem_fmt is not None:
-            # channels last only support 4d, try to expand dim then convert it back later.
-            if t.dim() == 3 and mem_fmt == torch.channels_last:
-                t = t.unsqueeze(2).to(memory_format=mem_fmt).squeeze(2)
+        if fmt != torch.contiguous_format:
+            # channels_last requires 4d; expand to 4d, reformat, then squeeze back.
+            if t.dim() == 3 and fmt == torch.channels_last:
+                t = t.unsqueeze(2).to(memory_format=fmt).squeeze(2)
             else:
-                t = t.to(memory_format=mem_fmt)
+                t = t.to(memory_format=fmt)
+        elif torch._prims_common.suggest_memory_format(t) != torch.contiguous_format:
+            # The meta kernel produced a non-contiguous layout but the real
+            # backend will produce contiguous. Fix the strides here.
+            t = t.to(memory_format=torch.contiguous_format)
         return FakeTensor(fake_mode, t, device)
 
     with in_kernel_invocation_manager(fake_mode):
@@ -1416,8 +1443,8 @@ def conv(
         else:
             return (
                 convert(out[0], mem_fmt),
-                convert(out[1], mem_fmt),
-                convert(out[2], None),
+                convert(out[1], weight_fmt),
+                convert(out[2], torch.contiguous_format),
             )
 
 
