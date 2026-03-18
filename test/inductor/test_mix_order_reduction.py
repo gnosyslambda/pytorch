@@ -937,6 +937,120 @@ class MixOrderReductionTest(TestBase):
         loss.backward()
         self.assertTrue(metrics.codegen_mix_order_reduction > 1)
 
+    @inductor_config.patch(split_reductions=False)
+    def test_keepdim_shape_mismatch(self):
+        """
+        Test that MixOrderReduction correctly handles keepdim=True reductions.
+
+        This test reproduces a bug where the final reduction in MixOrderReduction
+        generates `view(nsplit, rnumel).sum(dim=0)` which produces shape [rnumel],
+        but the expected output should be [1, rnumel] when keepdim=True.
+
+        The error manifests as:
+        RuntimeError: Function CompiledFunctionBackward returned an invalid gradient
+        at index N - got [2048] but expected shape compatible with [1, 2048]
+        """
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        # Create a model that produces reductions with keepdim=True in the backward pass
+        # This pattern is common in normalization layers like RMSNorm/LayerNorm
+        class KeepDimReductionModel(nn.Module):
+            def __init__(self, hidden_size):
+                super().__init__()
+                # Using shape [1, hidden_size] to ensure keepdim=True in backward
+                self.weight = nn.Parameter(torch.ones(1, hidden_size))
+                self.bias = nn.Parameter(torch.zeros(1, hidden_size))
+
+            def forward(self, x):
+                # x: [batch, hidden_size]
+                # Normalization-like operation that produces keepdim reductions in backward
+                mean = x.mean(dim=-1, keepdim=True)
+                var = ((x - mean) ** 2).mean(dim=-1, keepdim=True)
+                x_norm = (x - mean) / (var + 1e-5).sqrt()
+                return x_norm * self.weight + self.bias
+
+        M, N = 32768, 2048  # Large batch to trigger mix order reduction
+        model = KeepDimReductionModel(N).to(GPU_TYPE)
+
+        x = torch.randn(M, N, dtype=torch.float32, device=GPU_TYPE, requires_grad=True)
+        dy = torch.randn_like(x)
+
+        def fwd_bwd(model, x, dy):
+            x.grad = None
+            model.zero_grad()
+            out = model(x)
+            out.backward(dy)
+            return x.grad, model.weight.grad, model.bias.grad
+
+        # Reference (eager)
+        ref = fwd_bwd(model, x, dy)
+
+        # Compiled with mix order reduction
+        compiled_model = torch.compile(model)
+        act = fwd_bwd(compiled_model, x, dy)
+
+        # Verify shapes match (this is the core issue - shape mismatch)
+        self.assertEqual(ref[0].shape, act[0].shape, "x.grad shape mismatch")
+        self.assertEqual(ref[1].shape, act[1].shape, "weight.grad shape mismatch")
+        self.assertEqual(ref[2].shape, act[2].shape, "bias.grad shape mismatch")
+
+        # Verify numerical correctness
+        self.assertTrue(same(ref, act, tol=1e-3), f"ref:\n{ref}\nact:\n{act}")
+
+        # Verify mix order reduction was used
+        self.assertGreater(
+            metrics.codegen_mix_order_reduction,
+            0,
+            "Mix order reduction should be triggered",
+        )
+
+    @inductor_config.patch(split_reductions=False)
+    def test_sum_keepdim_backward(self):
+        """
+        Test sum with keepdim=True in backward pass triggers correct shape handling.
+
+        This directly tests the pattern that causes the shape mismatch:
+        - sum(dim=0, keepdim=True) should produce [1, N] not [N]
+        """
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        M, N = 32768, 2048
+
+        def f(x, w):
+            # Forward: element-wise multiply and sum
+            # Backward: sum with keepdim for weight gradient
+            y = x * w  # [M, N] * [1, N] -> [M, N]
+            return y.sum(dim=-1)  # Inner reduction: [M]
+
+        # Weight with shape [1, N] to ensure keepdim=True gradient
+        w = torch.randn(1, N, dtype=torch.float32, device=GPU_TYPE, requires_grad=True)
+        x = torch.randn(M, N, dtype=torch.float32, device=GPU_TYPE, requires_grad=True)
+
+        def fwd_bwd(f, x, w):
+            x.grad = None
+            w.grad = None
+            out = f(x, w)
+            # Create gradient that triggers outer reduction
+            loss = out.sum()
+            loss.backward()
+            return x.grad, w.grad
+
+        ref = fwd_bwd(f, x, w)
+
+        compiled_f = torch.compile(f)
+        act = fwd_bwd(compiled_f, x, w)
+
+        # Check shapes - the bug causes w.grad to be [N] instead of [1, N]
+        self.assertEqual(
+            ref[1].shape,
+            act[1].shape,
+            f"w.grad shape mismatch: expected {ref[1].shape}, got {act[1].shape}",
+        )
+
+        self.assertTrue(same(ref, act, tol=1e-3))
+
 
 @inductor_config.patch(
     "triton.mix_order_reduction", not inductor_config.triton.mix_order_reduction
