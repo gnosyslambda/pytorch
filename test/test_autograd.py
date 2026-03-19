@@ -5154,6 +5154,23 @@ SinBackward0, MulBackward0, torch::autograd::AccumulateGrad
         self.assertEqual(torch.autograd.is_view_replay_enabled(), prev)
 
         prev = torch.autograd.is_view_replay_enabled()
+
+        def enable_via_assigned_wrapper():
+            ctx = torch.autograd._force_original_view_tracking(not prev)
+            return ctx
+
+        enable_via_assigned_wrapper()
+        self.assertEqual(torch.autograd.is_view_replay_enabled(), not prev)
+        torch.autograd._force_original_view_tracking(prev)
+        self.assertEqual(torch.autograd.is_view_replay_enabled(), prev)
+
+        ctx = enable_via_assigned_wrapper()
+        self.assertEqual(torch.autograd.is_view_replay_enabled(), prev)
+        with ctx:
+            self.assertEqual(torch.autograd.is_view_replay_enabled(), not prev)
+        self.assertEqual(torch.autograd.is_view_replay_enabled(), prev)
+
+        prev = torch.autograd.is_view_replay_enabled()
         observed = None
 
         def identity():
@@ -5173,6 +5190,25 @@ SinBackward0, MulBackward0, torch::autograd::AccumulateGrad
         self.assertEqual(observed, prev)
         self.assertEqual(torch.autograd.is_view_replay_enabled(), prev)
         out = g(x)
+        self.assertTrue(
+            ("ViewBackward" if not prev else "AsStridedBackward") in str(out.grad_fn)
+        )
+        self.assertEqual(torch.autograd.is_view_replay_enabled(), prev)
+
+        observed = None
+
+        def enable_via_underscore_wrapper():
+            _ = torch.autograd._force_original_view_tracking(not prev)
+            return _
+
+        @enable_via_underscore_wrapper()
+        @identity()
+        def h(x):
+            return f(x)
+
+        self.assertEqual(observed, prev)
+        self.assertEqual(torch.autograd.is_view_replay_enabled(), prev)
+        out = h(x)
         self.assertTrue(
             ("ViewBackward" if not prev else "AsStridedBackward") in str(out.grad_fn)
         )

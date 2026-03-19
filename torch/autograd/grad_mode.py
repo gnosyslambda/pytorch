@@ -50,6 +50,9 @@ def _can_eagerly_apply_function_mode() -> bool:
             # intrinsic print instead of `PRINT_EXPR`.
             return True
         if instruction.opname.startswith("STORE_"):
+            if _is_store_then_return_wrapper(instructions, index):
+                frame = frame.f_back
+                continue
             return instruction.argval == "_"
         if instruction.opname == "RETURN_VALUE":
             # Direct wrapper helpers should inherit the outer call site's
@@ -72,6 +75,9 @@ def _can_eagerly_apply_function_mode() -> bool:
             # intrinsic print instead of `PRINT_EXPR`.
             return True
         if next_instruction.opname.startswith("STORE_"):
+            if _is_store_then_return_wrapper(instructions, index + 1):
+                frame = frame.f_back
+                continue
             return next_instruction.argval == "_"
         if next_instruction.opname == "RETURN_VALUE":
             # Direct wrapper helpers should inherit the outer call site's
@@ -81,6 +87,20 @@ def _can_eagerly_apply_function_mode() -> bool:
         return False
 
     return False
+
+
+def _is_store_then_return_wrapper(instructions, store_index: int) -> bool:
+    if store_index + 2 >= len(instructions):
+        return False
+
+    store_instruction = instructions[store_index]
+    load_instruction = instructions[store_index + 1]
+    return_instruction = instructions[store_index + 2]
+    return (
+        load_instruction.opname.startswith("LOAD_")
+        and load_instruction.argval == store_instruction.argval
+        and return_instruction.opname == "RETURN_VALUE"
+    )
 
 
 class no_grad(_NoParamDecoratorContextManager):
