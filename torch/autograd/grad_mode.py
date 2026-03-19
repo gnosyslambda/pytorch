@@ -1,4 +1,5 @@
 # mypy: allow-untyped-defs
+import bisect
 import dis
 import sys
 from typing import Any
@@ -30,34 +31,54 @@ def _can_eagerly_apply_function_mode() -> bool:
 
     while frame is not None:
         instructions = list(dis.get_instructions(frame.f_code))
-        for index, instruction in enumerate(instructions):
-            if instruction.offset != frame.f_lasti:
-                continue
+        if not instructions:
+            return False
 
-            next_instruction = (
-                instructions[index + 1] if index + 1 < len(instructions) else None
-            )
-            if next_instruction is None:
-                return False
-            if next_instruction.opname in {"POP_TOP", "PRINT_EXPR"}:
-                return True
-            if (
-                next_instruction.opname == "CALL_INTRINSIC_1"
-                and next_instruction.argrepr == "INTRINSIC_PRINT"
-            ):
-                # Python 3.14 lowers `compile(..., mode="single")` to an
-                # intrinsic print instead of `PRINT_EXPR`.
-                return True
-            if next_instruction.opname.startswith("STORE_"):
-                return next_instruction.argval == "_"
-            if next_instruction.opname == "RETURN_VALUE":
-                # Direct wrapper helpers should inherit the outer call site's
-                # function-vs-decorator/`with` behavior.
-                frame = frame.f_back
-                break
+        offsets = [instruction.offset for instruction in instructions]
+        index = bisect.bisect_right(offsets, frame.f_lasti) - 1
+        if index < 0:
             return False
-        else:
+
+        instruction = instructions[index]
+        if instruction.opname in {"POP_TOP", "PRINT_EXPR"}:
+            return True
+        if (
+            instruction.opname == "CALL_INTRINSIC_1"
+            and instruction.argrepr == "INTRINSIC_PRINT"
+        ):
+            # Python 3.14 lowers `compile(..., mode="single")` to an
+            # intrinsic print instead of `PRINT_EXPR`.
+            return True
+        if instruction.opname.startswith("STORE_"):
+            return instruction.argval == "_"
+        if instruction.opname == "RETURN_VALUE":
+            # Direct wrapper helpers should inherit the outer call site's
+            # function-vs-decorator/`with` behavior.
+            frame = frame.f_back
+            continue
+
+        next_instruction = (
+            instructions[index + 1] if index + 1 < len(instructions) else None
+        )
+        if next_instruction is None:
             return False
+        if next_instruction.opname in {"POP_TOP", "PRINT_EXPR"}:
+            return True
+        if (
+            next_instruction.opname == "CALL_INTRINSIC_1"
+            and next_instruction.argrepr == "INTRINSIC_PRINT"
+        ):
+            # Python 3.14 lowers `compile(..., mode="single")` to an
+            # intrinsic print instead of `PRINT_EXPR`.
+            return True
+        if next_instruction.opname.startswith("STORE_"):
+            return next_instruction.argval == "_"
+        if next_instruction.opname == "RETURN_VALUE":
+            # Direct wrapper helpers should inherit the outer call site's
+            # function-vs-decorator/`with` behavior.
+            frame = frame.f_back
+            continue
+        return False
 
     return False
 
